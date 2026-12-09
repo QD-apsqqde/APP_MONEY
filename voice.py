@@ -4,6 +4,7 @@ import io
 import json
 import os
 import sqlite3
+from html import escape
 from contextlib import closing
 from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
@@ -42,6 +43,15 @@ def connect():
                 id INTEGER PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL,
                 details TEXT NOT NULL DEFAULT '', day TEXT, clock TEXT,
                 done INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS note_styles (
+                item_id INTEGER PRIMARY KEY, size TEXT NOT NULL, bold INTEGER NOT NULL, strike INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS routines (
+                id INTEGER PRIMARY KEY, title TEXT NOT NULL, created TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS routine_checks (
+                routine_id INTEGER NOT NULL, day TEXT NOT NULL, PRIMARY KEY (routine_id, day)
             );
         """)
     return db
@@ -134,24 +144,98 @@ def manual_items(db, kind):
                 )
 
 
-def organizer():
-    st.title("APP MONEY")
-    st.caption("말로 남기고 일정과 할 일로 정리하세요.")
-    key = os.getenv("OPENAI_API_KEY")
-    audio = st.audio_input("음성 명령 녹음")
-    if not key:
-        st.caption("음성 명령을 사용하려면 서버에 OPENAI_API_KEY를 설정하세요.")
-    with closing(connect()) as db:
-        if st.button("메모 저장 및 명령 실행", type="primary", disabled=not (audio and key)):
-            try:
-                with st.spinner("음성을 기록하고 명령을 해석하는 중입니다."):
-                    with OpenAI(api_key=key, timeout=45) as client:
-                        record_command(db, client, audio)
-            except Exception:
-                st.error("음성 처리 중 오류가 발생했습니다. 메모 탭을 확인하고 같은 녹음으로 다시 시도하세요.")
+NOTE_SIZES = {"제목": 24, "본문": 16, "소본문": 13}
 
-        calendar, todos, notes = st.tabs(["캘린더", "할 일", "메모"])
-        with calendar:
+
+def notes_page(db):
+    st.title("메모")
+    with st.form("text_note", clear_on_submit=True):
+        body = st.text_area("내용")
+        size = st.selectbox("글자 크기", list(NOTE_SIZES), index=1)
+        first, second = st.columns(2)
+        bold = first.checkbox("굵게")
+        strike = second.checkbox("취소선")
+        if st.form_submit_button("저장") and body.strip():
+            with db:
+                item_id = db.execute(
+                    "INSERT INTO items (kind, title, details) VALUES ('note', '', ?)", (body,)
+                ).lastrowid
+                db.execute("INSERT INTO note_styles VALUES (?, ?, ?, ?)",
+                           (item_id, size, int(bold), int(strike)))
+    notes = db.execute("""
+        SELECT items.*, note_styles.size, note_styles.bold, note_styles.strike
+        FROM items LEFT JOIN note_styles ON items.id = note_styles.item_id
+        WHERE kind = 'note' ORDER BY id DESC
+    """).fetchall()
+    for note in notes:
+        size = NOTE_SIZES.get(note["size"], 16)
+        weight = 700 if note["bold"] else 400
+        decoration = "line-through" if note["strike"] else "none"
+        body = "\n".join(text for text in (note["title"], note["details"]) if text)
+        st.html(f'<div style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:{size}px;'
+                f'font-weight:{weight};text-decoration:{decoration}">{escape(body)}</div>')
+    st.subheader("음성 명령 기록")
+    for item in db.execute("SELECT * FROM recordings ORDER BY id DESC"):
+        st.caption(f"{item['created']} · {item['status']}")
+        st.text(item["transcript"])
+
+
+def routines_page(db):
+    st.subheader("매일 반복 루틴")
+    today = datetime.now(ZONE).date()
+    with st.form("new_routine", clear_on_submit=True):
+        title = st.text_input("루틴 이름")
+        if st.form_submit_button("루틴 추가") and title.strip():
+            with db:
+                db.execute("INSERT INTO routines (title, created) VALUES (?, ?)",
+                           (title.strip(), today.isoformat()))
+    day = st.date_input("루틴 완료 기록 날짜", value=today, max_value=today).isoformat()
+    entries = db.execute("""
+        SELECT r.*, c.day AS checked_day FROM routines AS r
+        LEFT JOIN routine_checks AS c ON c.routine_id = r.id AND c.day = ?
+        WHERE r.created <= ? ORDER BY r.id
+    """, (day, day)).fetchall()
+    for entry in entries:
+        checked = entry["checked_day"] is not None
+        done = st.checkbox(entry["title"], value=checked, key=f"routine_{entry['id']}_{day}")
+        if done != checked:
+            with db:
+                if done:
+                    db.execute("INSERT OR IGNORE INTO routine_checks VALUES (?, ?)", (entry["id"], day))
+                else:
+                    db.execute("DELETE FROM routine_checks WHERE routine_id = ? AND day = ?", (entry["id"], day))
+
+
+def organizer():
+    st.html("""
+        <style>
+            .stMainBlockContainer { max-width: 720px; padding-bottom: 8rem; }
+            .st-key-bottom_navigation {
+                position: fixed; bottom: 0; left: 50%; transform: translateX(-50%);
+                z-index: 50; width: min(100%, 660px); background: var(--background-color, Canvas);
+                padding: .55rem .5rem max(.55rem, env(safe-area-inset-bottom));
+                border-top: 1px solid rgba(128, 128, 128, .3);
+            }
+            .st-key-bottom_navigation [role="radiogroup"] {
+                display: flex; flex-wrap: nowrap; justify-content: space-between; gap: .25rem;
+            }
+            .st-key-bottom_navigation [role="radiogroup"] label { margin: 0; white-space: nowrap; }
+            @media (max-width: 480px) {
+                .st-key-bottom_navigation [role="radiogroup"] label p { font-size: .75rem; }
+            }
+        </style>
+    """)
+    with st.container(key="bottom_navigation"):
+        page = st.radio("하단 메뉴", ["⌂ 홈", "✎ 메모", "▦ 달력", "✓ 할 일", "₩ 가계부"],
+                        horizontal=True, label_visibility="collapsed")
+    with closing(connect()) as db:
+        if page == "✎ 메모":
+            notes_page(db)
+        elif page == "₩ 가계부":
+            st.title("가계부")
+            st.caption("준비 중")
+        if page == "▦ 달력":
+            st.title("달력")
             selected = st.date_input("볼 날짜", value=datetime.now(ZONE).date())
             manual_items(db, "event")
             events = db.execute(
@@ -164,7 +248,8 @@ def organizer():
                 st.text(f"{item['clock'] or '종일'} · {item['title']}")
                 if item["details"]:
                     st.text(item["details"])
-        with todos:
+        elif page == "✓ 할 일":
+            st.title("할 일")
             manual_items(db, "todo")
             for item in db.execute("SELECT * FROM items WHERE kind = 'todo' ORDER BY id DESC"):
                 suffix = f" · {item['day']}" if item["day"] else ""
@@ -174,12 +259,19 @@ def organizer():
                         db.execute("UPDATE items SET done = ? WHERE id = ?", (int(done), item["id"]))
                 if item["details"]:
                     st.text(item["details"])
-        with notes:
-            manual_items(db, "note")
-            for item in db.execute("SELECT * FROM items WHERE kind = 'note' ORDER BY id DESC"):
-                st.text(item["title"])
-                st.text(item["details"])
-            st.subheader("음성 명령 기록")
-            for item in db.execute("SELECT * FROM recordings ORDER BY id DESC"):
-                st.caption(f"{item['created']} · {item['status']}")
-                st.text(item["transcript"])
+            routines_page(db)
+        else:
+            st.title("APP MONEY")
+            st.html('<div style="height:2rem"></div>')
+            key = os.getenv("OPENAI_API_KEY")
+            audio = st.audio_input("음성 명령 녹음")
+            if not key:
+                st.caption("음성 명령을 사용하려면 서버에 OPENAI_API_KEY를 설정하세요.")
+            if st.button("메모 저장 및 명령 실행", type="primary", disabled=not (audio and key)):
+                try:
+                    with st.spinner("음성을 기록하고 명령을 해석하는 중입니다."):
+                        with OpenAI(api_key=key, timeout=45) as client:
+                            record_command(db, client, audio)
+                except Exception:
+                    st.error("음성 처리 중 오류가 발생했습니다. 메모 탭을 확인하고 같은 녹음으로 다시 시도하세요.")
+
