@@ -50,6 +50,10 @@ def connect():
             CREATE TABLE IF NOT EXISTS routines (
                 id INTEGER PRIMARY KEY, title TEXT NOT NULL, created TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS routine_schedule (
+                routine_id INTEGER PRIMARY KEY REFERENCES routines(id),
+                weekdays INTEGER NOT NULL, period TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS routine_checks (
                 routine_id INTEGER NOT NULL, day TEXT NOT NULL, PRIMARY KEY (routine_id, day)
             );
@@ -180,30 +184,89 @@ def notes_page(db):
         st.text(item["transcript"])
 
 
-def routines_page(db):
-    st.subheader("매일 반복 루틴")
+WEEKDAYS = ("월", "화", "수", "목", "금", "토", "일")
+PERIODS = ("아침", "낮", "저녁", "시간 자유")
+
+
+def set_routine_done(routine_id, day, key):
+    with closing(connect()) as db, db:
+        if st.session_state[key]:
+            db.execute("INSERT OR IGNORE INTO routine_checks VALUES (?, ?)", (routine_id, day))
+        else:
+            db.execute("DELETE FROM routine_checks WHERE routine_id = ? AND day = ?", (routine_id, day))
+
+
+def set_todo_done(item_id, key):
+    with closing(connect()) as db, db:
+        db.execute("UPDATE items SET done = ? WHERE id = ?", (int(st.session_state[key]), item_id))
+
+
+def routines_page(db, selected):
     today = datetime.now(ZONE).date()
-    with st.form("new_routine", clear_on_submit=True):
-        title = st.text_input("루틴 이름")
-        if st.form_submit_button("루틴 추가") and title.strip():
-            with db:
-                db.execute("INSERT INTO routines (title, created) VALUES (?, ?)",
-                           (title.strip(), today.isoformat()))
-    day = st.date_input("루틴 완료 기록 날짜", value=today, max_value=today).isoformat()
-    entries = db.execute("""
-        SELECT r.*, c.day AS checked_day FROM routines AS r
-        LEFT JOIN routine_checks AS c ON c.routine_id = r.id AND c.day = ?
-        WHERE r.created <= ? ORDER BY r.id
-    """, (day, day)).fetchall()
-    for entry in entries:
-        checked = entry["checked_day"] is not None
-        done = st.checkbox(entry["title"], value=checked, key=f"routine_{entry['id']}_{day}")
-        if done != checked:
-            with db:
-                if done:
-                    db.execute("INSERT OR IGNORE INTO routine_checks VALUES (?, ?)", (entry["id"], day))
+    with st.expander("루틴 추가"):
+        with st.form("new_routine", clear_on_submit=True):
+            title = st.text_input("루틴 이름")
+            days = st.multiselect("반복 요일", WEEKDAYS, default=WEEKDAYS)
+            period = st.selectbox("시간대", PERIODS, index=3)
+            if st.form_submit_button("루틴 저장"):
+                if not title.strip() or not days:
+                    st.error("루틴 이름과 반복 요일을 입력해 주세요.")
                 else:
-                    db.execute("DELETE FROM routine_checks WHERE routine_id = ? AND day = ?", (entry["id"], day))
+                    with db:
+                        routine_id = db.execute(
+                            "INSERT INTO routines (title, created) VALUES (?, ?)",
+                            (title.strip(), today.isoformat()),
+                        ).lastrowid
+                        weekdays = sum(1 << WEEKDAYS.index(day) for day in days)
+                        db.execute("INSERT INTO routine_schedule VALUES (?, ?, ?)",
+                                   (routine_id, weekdays, period))
+    day = selected.isoformat()
+    entries = db.execute("""
+        SELECT r.*, c.day AS checked_day, COALESCE(s.period, '시간 자유') AS period
+        FROM routines AS r
+        LEFT JOIN routine_schedule AS s ON s.routine_id = r.id
+        LEFT JOIN routine_checks AS c ON c.routine_id = r.id AND c.day = ?
+        WHERE r.created <= ? AND (COALESCE(s.weekdays, 127) & ?) != 0
+        ORDER BY r.id
+    """, (day, day, 1 << selected.weekday())).fetchall()
+    if not entries:
+        st.caption("이 날짜에 예정된 루틴이 없습니다.")
+        return
+    completed = sum(entry["checked_day"] is not None for entry in entries)
+    st.progress(completed / len(entries), text=f"{completed}/{len(entries)} 루틴 완료")
+    for period in PERIODS:
+        group = [entry for entry in entries if entry["period"] == period]
+        if group:
+            st.markdown(f"**{period}**")
+        for entry in group:
+            key = f"routine_{entry['id']}_{day}"
+            st.checkbox(entry["title"], value=entry["checked_day"] is not None,
+                        key=key, disabled=selected > today, on_change=set_routine_done,
+                        args=(entry["id"], day, key))
+
+
+def todos_page(db, selected):
+    day = selected.isoformat()
+    with st.expander("할 일 추가"):
+        manual_items(db, "todo")
+    scope = st.radio("할 일 보기", ["선택 날짜", "전체"], horizontal=True)
+    if scope == "전체":
+        items = db.execute("SELECT * FROM items WHERE kind = 'todo' ORDER BY done, day, id").fetchall()
+    else:
+        items = db.execute("""
+            SELECT * FROM items WHERE kind = 'todo'
+              AND (day = ? OR (done = 0 AND (day IS NULL OR day < ?)))
+            ORDER BY done, day IS NULL, day, id
+        """, (day, day)).fetchall()
+    if not items:
+        st.caption("표시할 할 일이 없습니다.")
+    for item in items:
+        suffix = f" · {item['day']}" if item["day"] else " · 날짜 미정"
+        key = f"todo_{item['id']}"
+        st.checkbox(item["title"] + suffix, value=bool(item["done"]), key=key,
+                    on_change=set_todo_done, args=(item["id"], key))
+        if item["details"]:
+            st.text(item["details"])
 
 
 def organizer():
@@ -250,16 +313,12 @@ def organizer():
                     st.text(item["details"])
         elif page == "✓ 할 일":
             st.title("할 일")
-            manual_items(db, "todo")
-            for item in db.execute("SELECT * FROM items WHERE kind = 'todo' ORDER BY id DESC"):
-                suffix = f" · {item['day']}" if item["day"] else ""
-                done = st.checkbox(item["title"] + suffix, value=bool(item["done"]), key=f"todo_{item['id']}")
-                if done != bool(item["done"]):
-                    with db:
-                        db.execute("UPDATE items SET done = ? WHERE id = ?", (int(done), item["id"]))
-                if item["details"]:
-                    st.text(item["details"])
-            routines_page(db)
+            selected = st.date_input("볼 날짜", value=datetime.now(ZONE).date(), key="planner_day")
+            routines, todos = st.tabs(["루틴", "할 일"])
+            with routines:
+                routines_page(db, selected)
+            with todos:
+                todos_page(db, selected)
         else:
             st.title("APP MONEY")
             st.html('<div style="height:2rem"></div>')
