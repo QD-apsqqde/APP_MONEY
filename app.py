@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 import edge_tts
 import streamlit as st
 
+from voice import organizer
+
 VOICE = "ko-KR-SunHiNeural"
 MAX_SCRIPT_LENGTH = 1200
 
@@ -70,7 +72,11 @@ def render(script):
         return (directory / "short.mp4").read_bytes()
 
 
-st.set_page_config(page_title="APP MONEY · 쇼츠 제작", page_icon="🎬")
+st.set_page_config(page_title="APP MONEY", page_icon="🎬")
+page = st.sidebar.radio("메뉴", ["음성 비서", "쇼츠 제작"])
+if page == "음성 비서":
+    organizer()
+    st.stop()
 st.title("쇼츠 제작")
 st.caption("소재 등록 → 대본 검토 → 영상 다운로드")
 
